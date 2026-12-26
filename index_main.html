@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- fixed-holiday-1778028748861 force-deploy-1797983866559 -->
+<!-- fixed-holiday-1778028748861 force-deploy-1798251931635 -->
 <html lang="ja">
 <head>
   <meta charset="UTF-8" />
@@ -27,7 +27,7 @@
     // 開きっぱなしのタブが旧コードのまま動き続けるのを防ぐ。画面復帰時と定期に自分自身を
     // no-store+クエリ付きで取得し、__APP_BUILD が変わっていれば「更新」バナーを表示する。
     // 本番デプロイ時は port_to_main.js が __APP_BUILD を自動更新する（手動更新不要）。
-    window.__APP_BUILD='build-1797983866559';
+    window.__APP_BUILD='build-1798251931635';
     (function(){
       var RUNNING=window.__APP_BUILD, shown=false, checking=false, vretry=0;
       function runningVer(){
@@ -145,7 +145,7 @@
 const { useState, useEffect, useLayoutEffect, useRef, useCallback, memo, useMemo } = React;
 
 // ★ バージョン管理：アップデートのたびにここだけ変更する
-const APP_VERSION = '3.176.0';
+const APP_VERSION = '3.178.0';
 // 本人認証を必須にするか。false の間は従来どおり名前を選ぶだけで入れる（移行期間）。
 //   false … 全員が今までどおり使える。端末の登録（＋スタッフを追加）は先にできる。
 //   true  … その端末で本人確認を済ませた人しかログイン画面に出ない。
@@ -8707,7 +8707,7 @@ const DashboardModal = memo(({isOpen,onClose,inspData,usrChk,onSetChecked,onPick
                     ['holiday','⚙','休業日の設定','定休日・第2火曜・臨時の休み',onOpenHoliday,true],
                     ['restore','🕒','データ復旧','時点保存から戻す（開けるのは決まった人だけ）',onOpenRestore,true],
                     ['works','🔧','主作業の設定','作業内容の項目・バッジ・色・月数・入庫制限の扱い',onOpenWorks,true],
-                    ['offline','💾','オフライン予定表の控え','ネットが止まった時に紙で使う控えを出す',onOpenOffline,false],
+                    ['offline','💾','オフライン予定表の控え','ネットが止まった時に紙で使う控えを出す'+(offAutoLoad().on?'（この PC は毎日 自動で保存：入）':''),onOpenOffline,false],
                   ].filter(x=>!x[5]||canAdmin).map(([id,ic,ttl,txt,fn])=>(
                     <div key={id} data-dashtool={id} onClick={()=>fn&&fn()} title={ttl}
                       style={{...TILE,minHeight:100,cursor:'pointer'}}>
@@ -10507,6 +10507,117 @@ const offSheetHtml = (d) => {
     + blank(14)
     + "</div><" + "script>" + OFF_JS + "HUBOFF(" + J(chips) + "," + J(d.customers) + "," + J(d.madeDk) + ");" + "<" + "/script></body></html>";
 };
+// ══ オフライン予定表の控え：この PC に毎日 自動で保存する（2026-12-23 ユーザー承認）══════════════
+//   なぜ：江川さんのPCで作った紙の控えは、ルーターが別で共有PCへ届かない（約7週間 届いていなかった）。
+//   → Hub の画面そのものが、ネットがつながっている間に、その PC のダウンロードフォルダへ控えを保存する。
+//   ・設定は【この端末だけ】（localStorage）。共有のデータには1文字も書かない。初めは「切」。
+//   ・保存するのは1日1回（その日 Hub を開いて最初）。開けっぱなしの時は日付が変わったら保存する。
+//   ・★古い中身を「今日の控え」として保存しない：サーバーへ1回読みに行って届いた時だけ保存する。
+//     全部のキーの最初の読み込みが済むまで待つ。予定が1件も無い時は保存しない（読めていない疑い）。
+//   ・失敗したら 5分→10分→20分→40分→60分おきにやり直す（サーバーを読み続けない）。
+//   ・★ブラウザが止めたダウンロードは、こちらから分からない（弱点）。最初に入れる時は必ずその場で1回保存して見てもらう。
+const OFFAUTO_KEY = STOR + 'offauto';
+const OFFAUTO_FIRST_MS = 25000;        // 開いてから最初に試すまで
+const OFFAUTO_TICK_MS = 5 * 60000;     // 日付が変わったか・やり直しの時刻が来たかを見る間隔（サーバーは読まない）
+const OFFAUTO_SETTLE_MS = 6000;        // サーバーに届いたのを確かめてから、画面のデータが追いつくのを待つ
+const offAutoLoad = () => { try { const v = JSON.parse(localStorage.getItem(OFFAUTO_KEY) || 'null'); return (v && typeof v === 'object' && !Array.isArray(v)) ? v : {}; } catch (e) { return {}; } };
+const offAutoSave = v => { try { localStorage.setItem(OFFAUTO_KEY, JSON.stringify(v || {})); } catch (e) {} };
+const offAutoDay = t => { const d = new Date(t); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+const offAutoWhichOk = w => w === 'honten' || w === 'sanda' || w === 'both';
+// いま自動で保存する番か（純関数）
+const offAutoDue = (cfg, now) => !!(cfg && cfg.on && offAutoWhichOk(cfg.which)
+  && cfg.day !== offAutoDay(now)                               // きょうの分はまだ
+  && !(cfg.nextTry && now < cfg.nextTry)                       // やり直しの時刻がまだ来ていない
+  && !(cfg.busy && now - cfg.busy < 3 * 60000));               // ほかのタブが保存している最中
+// 失敗した後、次に試すまでの分（5・10・20・40・60・60…）
+const offAutoBackoffMin = n => Math.min(60, 5 * Math.pow(2, Math.max(0, (n || 1) - 1)));
+// 画面に出す状態（純関数）
+const offAutoStat = (cfg, now) => {
+  const p2 = x => String(x).padStart(2, '0');
+  const fmt = t => { const d = new Date(t); return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + p2(d.getHours()) + ':' + p2(d.getMinutes()); };
+  const hm = t => { const d = new Date(t); return p2(d.getHours()) + ':' + p2(d.getMinutes()); };
+  if (!cfg || !cfg.on) return { tone: 'off', text: 'いまは「切」です（自動では保存しません）' };
+  if (cfg.err && (!cfg.at || (cfg.errAt || 0) > cfg.at)) return { tone: 'warn',
+    text: '✖ 保存できていません：' + cfg.err + (cfg.at ? '　最後に保存できたのは ' + fmt(cfg.at) : '') + (cfg.nextTry && cfg.nextTry > now ? '　次は ' + hm(cfg.nextTry) + ' ごろにもう一度試します' : '') };
+  if (!cfg.at) return { tone: 'warn', text: 'まだ保存していません（Hub を開いたまま少し待つと保存されます）' };
+  const stores = Array.isArray(cfg.stores) && cfg.stores.length ? '（' + cfg.stores.join('・') + '）' : '';
+  if (cfg.day !== offAutoDay(now)) return { tone: 'warn', text: '最後に保存：' + fmt(cfg.at) + stores + '　きょうの分はまだです（まもなく保存します）' };
+  // フォルダを決めてあるのに、そこへ入れられなかった時（控えは欠かさないよう、ダウンロードフォルダへ出してある）
+  if (cfg.dir && cfg.dirNg) return { tone: 'warn', text: '最後に保存：' + fmt(cfg.at) + stores + '　⚠ 「' + (cfg.dirName || '控えのフォルダ') + '」へ入れられなかったので、ダウンロードフォルダへ保存しました（' + cfg.dirNg + '）' };
+  return { tone: 'ok', text: '✔ 最後に保存：' + fmt(cfg.at) + stores + (cfg.dir && cfg.where === 'dir' ? '　📁 ' + (cfg.dirName || '控えのフォルダ') : '') };
+};
+// ── 控えの置き場所：この PC のフォルダを1つ決める（v3.178.0・2026-12-26 ユーザー「ダウンロードの中に控えのフォルダがあった方が」）──
+//   ・ブラウザのふつうのダウンロードは、保存先のフォルダを選べない（ダウンロードフォルダに毎日たまる）。
+//     → 人が1回だけフォルダを選ぶと、そのフォルダへ書ける（Edge・Chrome の「フォルダへのアクセス」）。
+//   ・選んだフォルダの印は【この端末のブラウザ】に覚える（IndexedDB・テスト版と本番で名前を分ける）。共有のデータには書かない。
+//   ・★フォルダへ入れられない時（許可が切れた・フォルダが無い）は、控えを欠かさないよう今までどおりダウンロードへ出して、知らせる。
+//   ・フォルダの中の古い控え（Hub が作った名前のファイルだけ）は OFFDIR_KEEP_DAYS 日より前を消す。ほかのファイルには触らない。
+const OFFDIR_DB = STOR + 'offdir';
+const OFFDIR_KEEP_DAYS = 7;
+const offDirCan = () => { try { return typeof window.showDirectoryPicker === 'function' && typeof indexedDB !== 'undefined'; } catch (e) { return false; } };
+const offDirIdb = (mode, fn) => new Promise((res, rej) => {
+  try {
+    const rq = indexedDB.open(OFFDIR_DB, 1);
+    rq.onupgradeneeded = () => { try { rq.result.createObjectStore('h'); } catch (e) {} };
+    rq.onerror = () => rej(rq.error);
+    rq.onsuccess = () => {
+      const db = rq.result; let out;
+      try {
+        const tx = db.transaction('h', mode); const r = fn(tx.objectStore('h'));
+        if (r) r.onsuccess = () => { out = r.result; };
+        tx.oncomplete = () => { try { db.close(); } catch (e) {} res(out); };
+        tx.onerror = tx.onabort = () => { try { db.close(); } catch (e) {} rej(tx.error); };
+      } catch (e) { try { db.close(); } catch (e2) {} rej(e); }
+    };
+  } catch (e) { rej(e); }
+});
+const offDirGet = () => offDirIdb('readonly', s => s.get('dir')).then(v => v || null).catch(() => null);
+const offDirPut = h => offDirIdb('readwrite', s => s.put(h, 'dir'));
+const offDirDel = () => offDirIdb('readwrite', s => s.delete('dir')).catch(() => {});
+// 許可があるか（ask＝人が押した時だけ、ブラウザにたずねる）
+const offDirPerm = async (h, ask) => {
+  const o = { mode: 'readwrite' }; let p = 'prompt';
+  try { p = await h.queryPermission(o); } catch (e) {}
+  if (p !== 'granted' && ask) { try { p = await h.requestPermission(o); } catch (e) {} }
+  return p;
+};
+// いま使えるフォルダ（決めていない・使えない時は h:null と理由）
+const offDirOpen = async (ask) => {
+  const cfg = offAutoLoad();
+  if (!cfg.dir || !offDirCan()) return { h: null, why: '' };
+  try {
+    const h = await offDirGet();
+    if (!h) return { h: null, why: 'フォルダの記憶が消えています' };
+    const p = await offDirPerm(h, !!ask);
+    if (p !== 'granted') return { h: null, why: 'この PC の許可が要ります' };
+    return { h, why: '' };
+  } catch (e) { return { h: null, why: 'フォルダを開けません' }; }
+};
+// フォルダへ1つ書く（書いた後に読み返して、空でないことを確かめる）
+const offDirWrite = async (h, name, text) => {
+  const fh = await h.getFileHandle(name, { create: true });
+  const w = await fh.createWritable();
+  await w.write(new Blob([text], { type: 'text/html;charset=utf-8' }));
+  await w.close();
+  const f = await fh.getFile();
+  if (!f || !f.size) throw new Error('empty');
+  return f.size;
+};
+// 消してよい古い控えの名前（純関数）。Hub が作った名前「予定表_店_年-月-日.html」だけ・keep 日より前だけ
+const offDirOld = (names, now, keep) => {
+  const c = new Date(now); c.setDate(c.getDate() - (Math.max(1, keep || 1) - 1));
+  const cut = c.getFullYear() * 10000 + (c.getMonth() + 1) * 100 + c.getDate();
+  return (names || []).filter(n => { const m = /^予定表_(本店|三田店)_(\d{4})-(\d{1,2})-(\d{1,2})\.html$/.exec(String(n)); return !!m && (Number(m[2]) * 10000 + Number(m[3]) * 100 + Number(m[4])) < cut; });
+};
+const offDirClean = async (h, now) => {
+  const names = []; const it = h.entries();
+  for (;;) { const r = await it.next(); if (r.done) break; if (r.value && r.value[1] && r.value[1].kind === 'file') names.push(r.value[0]); }
+  let k = 0;
+  for (const n of offDirOld(names, now, OFFDIR_KEEP_DAYS)) { try { await h.removeEntry(n); k++; } catch (e) {} }
+  return k;
+};
+// 全部のキーの「最初の読み込み」が済んだか（見るだけ。まとめ読みの作りには手を入れない）
+const hubPollAllLoaded = () => { try { let n = 0, ok = true; __hubPoll.subs.forEach(x => { n++; if (!x.loaded) ok = false; }); return ok && n > 0; } catch (e) { return false; } };
 const cfxLoad = async (sGet) => {
   const idx = await sGet(cfxIndexKey());
   if (!idx || !Number(idx.chunks)) return null;
@@ -20966,16 +21077,132 @@ function AppInner() {
   const offlineSave=useCallback(async(which)=>{
     const list=which==="both"?["honten","sanda"]:[which];
     setOfflineMsg("作っています…");
-    const made=[];
+    // 控えのフォルダを決めてある PC では、そこへ入れる（押した時なので、許可が要ればここでブラウザがたずねる）
+    const dir=await offDirOpen(true);
+    const made=[];let inDir=0;
     for(const sid of list){
       try{
         const d=await offlineCollect(sid);
-        const name="予定表_"+d.storeName+"_"+d.madeDk+".html";
-        if(offlineDownload(name,offSheetHtml(d)))made.push(name+"（"+d.days.length+"日分・顧客"+d.customers.length+"件）");
+        const name="予定表_"+d.storeName+"_"+d.madeDk+".html";const html=offSheetHtml(d);
+        let ok=false;
+        if(dir.h){try{await offDirWrite(dir.h,name,html);ok=true;inDir++;}catch(e){console.warn("[控え] フォルダへ書けません",e&&e.message);}}
+        if(!ok)ok=offlineDownload(name,html);
+        if(ok)made.push(name+"（"+d.days.length+"日分・顧客"+d.customers.length+"件）");
       }catch(e){console.error("[控え]",e);setOfflineMsg("作れませんでした："+String((e&&e.message)||e));return;}
     }
-    setOfflineMsg(made.length?("保存しました　"+made.join("　/　")):"作れませんでした");
+    const c0=offAutoLoad();
+    const where=(c0.dir&&offDirCan())?(inDir===list.length?"　📁「"+(c0.dirName||"控えのフォルダ")+"」へ":"　（フォルダへ入れられなかったので、ダウンロードフォルダへ）"):"";
+    setOfflineMsg(made.length?("保存しました"+where+"　"+made.join("　/　")):"作れませんでした");
   },[offlineCollect]);
+
+  // ── この PC に毎日 自動で保存する（2026-12-23）。決まりは上の「OFFAUTO」の説明を見ること ──
+  const [offAuto,setOffAuto]=useState(offAutoLoad);
+  const offAutoBusy=useRef(false);
+  const offCollectRef=useRef(offlineCollect);offCollectRef.current=offlineCollect;   // いつも一番新しいデータで集める
+  const offAutoRun=useCallback(async(force)=>{
+    if(offAutoBusy.current)return "busy";
+    const t0=Date.now();const cfg=offAutoLoad();
+    if(!cfg.on||!offAutoWhichOk(cfg.which))return "off";
+    if(!force){
+      if(!offAutoDue(cfg,t0))return "notdue";
+      try{if(typeof navigator!=="undefined"&&navigator.onLine===false)return "offline";}catch(e){}
+      if(!hubPollAllLoaded())return "loading";
+    }
+    offAutoBusy.current=true;
+    offAutoSave(Object.assign({},cfg,{busy:t0}));
+    const fail=why=>{
+      const c=offAutoLoad();const now=Date.now();const today=offAutoDay(now);
+      const n=(c.failDay===today?(c.failN||0):0)+1;
+      const nx=Object.assign({},c,{busy:0,err:String(why||""),errAt:now,failDay:today,failN:n,nextTry:now+offAutoBackoffMin(n)*60000});
+      offAutoSave(nx);setOffAuto(nx);console.warn("[控え・自動] 保存できません：",why);return "fail";
+    };
+    try{
+      // ⓪ 置き場所：控えのフォルダを決めてあればそこへ。force＝人が押した時だけ許可をたずねる（押した直後でないとたずねられないので最初に）
+      const dir=await offDirOpen(!!force);
+      // ① サーバーに届くかを1回たしかめる（届かないのに、手元の古い写しを「きょうの控え」にしない）
+      await sGet(cfxIndexKey());
+      let down=0;try{down=window.__hubGasDown||0;}catch(e){}
+      if(down)return fail("サーバーに届きません（ネットが止まっているかもしれません）");
+      if(!force)await new Promise(r=>setTimeout(r,(window.__hubTestHooks?300:OFFAUTO_SETTLE_MS)));
+      const list=cfg.which==="both"?["honten","sanda"]:[cfg.which];
+      const made=[];let inDir=0;
+      for(const sid of list){
+        const d=await offCollectRef.current(sid);
+        const rows=d.days.reduce((a,x)=>a+x.insp.length+x.sched.length,0);
+        if(!rows)return fail("予定が1件も読めていません");
+        const name="予定表_"+d.storeName+"_"+d.madeDk+".html";const html=offSheetHtml(d);
+        // ★フォルダへ入れられない時も、控えは欠かさない：今までどおりダウンロードへ出す（理由は dirNg に残して知らせる）
+        let ok=false;
+        if(dir.h){try{await offDirWrite(dir.h,name,html);ok=true;inDir++;}catch(e){dir.why="フォルダへ書けませんでした";console.warn("[控え・自動] フォルダへ書けません",e&&e.message);}}
+        if(!ok){
+          if(!offlineDownload(name,html))return fail("ファイルを作れませんでした");
+          if(list.length>1)await new Promise(r=>setTimeout(r,800));
+        }
+        made.push(d.storeName);
+      }
+      const now=Date.now();
+      const allDir=!!dir.h&&inDir===list.length;
+      if(allDir){try{await offDirClean(dir.h,now);}catch(e){}}   // 古い控え（Hub が作った名前のものだけ）を片づける
+      const c1=offAutoLoad();const useDir=!!c1.dir&&offDirCan();
+      const nx=Object.assign({},c1,{busy:0,day:offAutoDay(now),at:now,stores:made,err:"",errAt:0,failN:0,nextTry:0,
+        where:allDir?"dir":"dl",dirNg:(useDir&&!allDir)?(dir.why||"フォルダへ書けませんでした"):""});
+      offAutoSave(nx);setOffAuto(nx);return "saved";
+    }catch(e){return fail("作れませんでした："+String((e&&e.message)||e));}
+    finally{offAutoBusy.current=false;}
+  },[]);
+  // 入・切と店を決める（入れた時は、その場で1回保存して見てもらう＝ブラウザの確認もここで出る）
+  const offAutoSet=useCallback(k=>{
+    const cur=offAutoLoad();
+    if(!offAutoWhichOk(k)){const nx=Object.assign({},cur,{on:false,busy:0});offAutoSave(nx);setOffAuto(nx);return;}
+    const nx=Object.assign({},cur,{on:true,which:k,day:"",busy:0,err:"",errAt:0,failN:0,nextTry:0});
+    offAutoSave(nx);
+    // ★読み返す：ブラウザが設定を覚えられない PC（保存の場所がいっぱい・保存を止める設定）では、「入」に見せない
+    const back=offAutoLoad();
+    if(!back.on||back.which!==k){setOffAuto(Object.assign({},cur,{on:false,err:"この PC のブラウザが設定を覚えられませんでした",errAt:Date.now(),keepNg:true}));return;}
+    setOffAuto(nx);offAutoRun(true);
+  },[offAutoRun]);
+  // ── 控えの置き場所：フォルダを決める／ダウンロードに戻す／許可をもらい直す（v3.178.0）──
+  const [offDirMsg,setOffDirMsg]=useState("");
+  const [offDirHide,setOffDirHide]=useState(false);
+  const offDirPick=useCallback(async()=>{
+    setOffDirMsg("");
+    let h=null;
+    try{h=await window.showDirectoryPicker({id:"hubhikae",mode:"readwrite",startIn:"downloads"});}
+    catch(e){if(!(e&&e.name==="AbortError"))setOffDirMsg("✖ フォルダを選べませんでした（「ダウンロード」そのものは選べません。その中にフォルダを作って選んでください）");return;}
+    try{
+      if((await offDirPerm(h,true))!=="granted"){setOffDirMsg("✖ このフォルダへ保存する許可がもらえませんでした");return;}
+      await offDirPut(h);
+      if(!(await offDirGet())){setOffDirMsg("✖ この PC のブラウザがフォルダを覚えられませんでした");return;}
+      const nx=Object.assign({},offAutoLoad(),{dir:true,dirName:String(h.name||""),dirNg:""});
+      offAutoSave(nx);
+      if(!offAutoLoad().dir){setOffDirMsg("✖ この PC のブラウザが設定を覚えられませんでした");return;}
+      setOffAuto(nx);setOffDirHide(false);
+      setOffDirMsg("✔ 「"+nx.dirName+"」に決めました。"+(nx.on?"いま、このフォルダへ保存します。":"「入」にすると、このフォルダへ保存します。"));
+      if(nx.on)offAutoRun(true);
+    }catch(e){setOffDirMsg("✖ フォルダを決められませんでした："+String((e&&e.message)||e));}
+  },[offAutoRun]);
+  const offDirClear=useCallback(async()=>{
+    await offDirDel();
+    const nx=Object.assign({},offAutoLoad(),{dir:false,dirName:"",dirNg:"",where:"dl"});
+    offAutoSave(nx);setOffAuto(nx);setOffDirMsg("ダウンロードフォルダへ保存する形に戻しました（フォルダの中のファイルはそのままです）。");
+  },[]);
+  const offDirAllow=useCallback(async()=>{
+    const d=await offDirOpen(true);
+    if(!d.h){
+      const nx=Object.assign({},offAutoLoad(),{dirNg:d.why||"この PC の許可が要ります"});offAutoSave(nx);setOffAuto(nx);
+      setOffDirMsg("✖ フォルダへ保存できません（"+nx.dirNg+"）。もう一度「フォルダを決める」からやり直してください。");return;
+    }
+    const nx=Object.assign({},offAutoLoad(),{dirNg:""});offAutoSave(nx);setOffAuto(nx);setOffDirMsg("");
+    if(nx.on)offAutoRun(true);
+  },[offAutoRun]);
+  useEffect(()=>{
+    if(!offAuto.on)return;
+    const tick=()=>{offAutoRun(false);};
+    const t1=setTimeout(tick,window.__hubTestHooks?1500:OFFAUTO_FIRST_MS);
+    const iv=setInterval(tick,OFFAUTO_TICK_MS);
+    return()=>{clearTimeout(t1);clearInterval(iv);};
+  },[offAuto.on,offAutoRun]);
+  useEffect(()=>{try{if(window.__hubTestHooks)window.__hubOffAuto={run:offAutoRun,due:offAutoDue,stat:offAutoStat,day:offAutoDay,backoff:offAutoBackoffMin,allLoaded:hubPollAllLoaded,key:OFFAUTO_KEY,dirOld:offDirOld,dirDb:OFFDIR_DB,dirKeep:OFFDIR_KEEP_DAYS};}catch(e){}},[offAutoRun]);
 
   const getInsps   =useCallback(dk=>Array.from({length:8},(_,i)=>((inspData[dk]||[])[i]||null)||blankInsp()),[inspData]);
   const getSchedRow=useCallback((dk,slot)=>schedData[dk]?.[slot]||blankSched(),[schedData]);
@@ -25453,11 +25680,24 @@ ${_lbl} は ${_nf.m0+1}/${_nf.d}〜${_nt.m0+1}/${_nt.d} に ${_who} が使いま
 
       {/* -- データ復旧（4名のみ） -- */}
       <RestoreModal isOpen={showRestore} onClose={()=>setShowRestore(false)} currentUser={currentUser} inspData={inspData}/>
+      {/* ── 控えのフォルダへ入れられなかった時の知らせ（v3.178.0）。この PC だけ・控えそのものはダウンロードへ出してある ── */}
+      {offAuto.on&&offAuto.dir&&offAuto.dirNg&&!offDirHide&&!offlineOpen&&(
+        <div data-offdir-ask="1" style={{position:"fixed",left:14,bottom:14,zIndex:1500,width:"min(370px,92vw)",background:"white",border:"2px solid #f59e0b",borderRadius:12,boxShadow:"0 10px 30px rgba(0,0,0,.25)",padding:"11px 13px"}}>
+          <div style={{fontWeight:900,fontSize:13,color:"#92400e"}}>📁 控えをフォルダへ入れられませんでした</div>
+          <div style={{fontSize:11.5,color:"#475569",lineHeight:1.8,margin:"4px 0 8px"}}>
+            「{offAuto.dirName||"控えのフォルダ"}」へ入れられなかったので、きょうの控えは<b>ダウンロードフォルダ</b>へ保存してあります（{offAuto.dirNg}）。<br/>
+            下のボタンを押して、出てきた窓で<b>「毎回 許可」</b>の方を選ぶと、次の日から聞かれません。
+          </div>
+          <div style={{display:"flex",gap:6}}>
+            <button data-offdir-askgo="1" onClick={offDirAllow} style={{flex:1,padding:"8px 10px",borderRadius:8,border:"none",background:"#d97706",color:"white",fontWeight:800,fontSize:12,cursor:"pointer"}}>許可して、フォルダへ保存する</button>
+            <button data-offdir-askhide="1" onClick={()=>setOffDirHide(true)} style={{padding:"8px 12px",borderRadius:8,border:"1.5px solid #cbd5e1",background:"white",color:"#334155",fontWeight:800,fontSize:12,cursor:"pointer"}}>閉じる</button>
+          </div>
+        </div>)}
       {/* ── オフライン予定表の控え（2026-10-09）。押した時にどの店の分を出すか選ぶ ── */}
       {offlineOpen&&(
         <div onClick={()=>setOfflineOpen(false)} style={{position:"fixed",inset:0,background:"rgba(0,0,0,.45)",zIndex:2100,display:"flex",alignItems:"center",justifyContent:"center",padding:20}}>
-          <div onClick={e=>e.stopPropagation()} style={{background:"white",borderRadius:14,width:"min(560px,95vw)",boxShadow:"0 20px 60px rgba(0,0,0,.3)",overflow:"hidden"}}>
-            <div style={{padding:"15px 20px",background:"linear-gradient(135deg,#047857,#059669)",color:"white"}}>
+          <div onClick={e=>e.stopPropagation()} data-offline-dlg="1" style={{background:"white",borderRadius:14,width:"min(560px,95vw)",maxHeight:"94vh",overflowY:"auto",boxShadow:"0 20px 60px rgba(0,0,0,.3)"}}>
+            <div style={{padding:"15px 20px",background:"linear-gradient(135deg,#047857,#059669)",color:"white",borderRadius:"14px 14px 0 0"}}>
               <div style={{fontWeight:900,fontSize:15}}>💾 オフライン予定表の控えを保存</div>
               <div style={{fontSize:11,opacity:.9,marginTop:3}}>ネットが止まった時に、この控えを開いて紙に印刷して使います</div>
             </div>
@@ -25478,8 +25718,68 @@ ${_lbl} は ${_nf.m0+1}/${_nf.d}〜${_nt.m0+1}/${_nt.d} に ${_who} が使いま
                   {offlineMsg}
                 </div>
               )}
+              {/* ── この PC に毎日 自動で保存する（2026-12-23）── */}
+              {(()=>{
+                const st=offAutoStat(offAuto,Date.now());const cur=offAuto.on&&offAutoWhichOk(offAuto.which)?offAuto.which:"off";
+                const tone=st.tone==="ok"?["#ecfdf5","#a7f3d0","#065f46"]:st.tone==="warn"?["#fffbeb","#fde68a","#92400e"]:["#f8fafc","#e2e8f0","#64748b"];
+                return (
+                  <div data-offauto-box="1" style={{marginTop:14,padding:"12px 13px",borderRadius:10,border:"1.5px solid #a7f3d0",background:"#f0fdf4"}}>
+                    <div style={{fontWeight:900,fontSize:13,color:"#065f46"}}>🔁 この PC に毎日 自動で保存する</div>
+                    <div style={{fontSize:11.5,color:"#475569",lineHeight:1.8,margin:"3px 0 8px"}}>
+                      Hub を開いている間、<b>その日の最初に1回</b>、選んだ店の控えを自動で保存します。
+                    </div>
+                    <div data-offauto-now={cur==="off"?"off":"on"} style={{display:"flex",alignItems:"center",gap:8,margin:"0 0 9px",fontSize:13,fontWeight:900,color:"#0f172a"}}>
+                      いまの設定：
+                      <span style={{padding:"3px 12px",borderRadius:999,fontSize:13,fontWeight:900,color:"white",background:cur==="off"?"#64748b":"#047857"}}>
+                        {cur==="off"?"切（自動では保存しません）":"入（"+(cur==="both"?"両店の分":cur==="honten"?"本店の分":"三田店の分")+"を毎日 保存します）"}
+                      </span>
+                    </div>
+                    {offAuto.keepNg&&cur==="off"&&(
+                      <div data-offauto-keepng="1" style={{margin:"0 0 9px",padding:"7px 10px",borderRadius:8,background:"#fef2f2",border:"1px solid #fecaca",color:"#991b1b",fontSize:12,fontWeight:700,lineHeight:1.7}}>
+                        ✖ この PC のブラウザが設定を覚えられなかったため、「入」にできませんでした。
+                      </div>)}
+                    <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>
+                      {[["off","切"],["honten","🏠 本店の分"],["sanda","🏪 三田店の分"],["both","両店の分"]].map(([k,lb])=>(
+                        <button key={k} data-offauto={k} data-on={cur===k?"1":"0"} onClick={()=>offAutoSet(k)}
+                          style={{flex:k==="off"?"0 0 72px":1,minWidth:k==="off"?72:110,padding:"9px 8px",borderRadius:9,cursor:"pointer",fontWeight:800,fontSize:12.5,
+                            border:cur===k?("2px solid "+(k==="off"?"#64748b":"#047857")):"1.5px solid #cbd5e1",background:cur===k?(k==="off"?"#64748b":"#047857"):"white",color:cur===k?"white":"#334155"}}>{(cur===k?"✓ ":"")+lb}</button>
+                      ))}
+                    </div>
+                    <div data-offauto-stat={st.tone} style={{marginTop:9,padding:"7px 10px",borderRadius:8,background:tone[0],border:"1px solid "+tone[1],color:tone[2],fontSize:12,fontWeight:700,lineHeight:1.7}}>{st.text}</div>
+                    {/* ── 保存する場所（v3.178.0）：控え用のフォルダを決められる（フォルダへ書けるブラウザだけ） ── */}
+                    {offDirCan()&&(
+                      <div data-offdir-box={offAuto.dir?"dir":"dl"} style={{marginTop:10,padding:"10px 11px",borderRadius:9,border:"1px solid #cbd5e1",background:"white"}}>
+                        <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",fontSize:12.5,fontWeight:900,color:"#0f172a"}}>
+                          📁 保存する場所：
+                          <span data-offdir-now="1" style={{padding:"2px 10px",borderRadius:999,fontSize:12.5,fontWeight:900,color:"white",background:offAuto.dir?"#1d4ed8":"#64748b"}}>
+                            {offAuto.dir?("「"+(offAuto.dirName||"控えのフォルダ")+"」フォルダ"):"ダウンロードフォルダ"}
+                          </span>
+                        </div>
+                        <div style={{fontSize:11,color:"#64748b",lineHeight:1.8,margin:"4px 0 7px"}}>
+                          {offAuto.dir
+                            ?<span>控えはこのフォルダに入ります。<b>{OFFDIR_KEEP_DAYS}日より前の控えは自動で消します</b>（Hub が作った「予定表_…」だけ。ほかのファイルには触りません）。</span>
+                            :<span>ダウンロードフォルダには、ファイルが毎日たまります。<b>控え用のフォルダを1つ決める</b>と、そこへまとめて入れ、古い分は自動で消します。</span>}
+                        </div>
+                        <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>
+                          <button data-offdir-pick="1" onClick={offDirPick} style={{padding:"8px 12px",borderRadius:8,border:"none",background:"#1d4ed8",color:"white",fontWeight:800,fontSize:12,cursor:"pointer"}}>{offAuto.dir?"📁 フォルダを変える":"📁 控え用のフォルダを決める"}</button>
+                          {offAuto.dir&&offAuto.dirNg&&<button data-offdir-allow="1" onClick={offDirAllow} style={{padding:"8px 12px",borderRadius:8,border:"none",background:"#d97706",color:"white",fontWeight:800,fontSize:12,cursor:"pointer"}}>許可して、フォルダへ保存する</button>}
+                          {offAuto.dir&&<button data-offdir-clear="1" onClick={offDirClear} style={{padding:"8px 12px",borderRadius:8,border:"1.5px solid #cbd5e1",background:"white",color:"#334155",fontWeight:800,fontSize:12,cursor:"pointer"}}>ダウンロードフォルダに戻す</button>}
+                        </div>
+                        {offDirMsg&&<div data-offdir-msg="1" style={{marginTop:7,padding:"6px 9px",borderRadius:7,background:offDirMsg.indexOf("✖")===0?"#fef2f2":"#eff6ff",border:"1px solid "+(offDirMsg.indexOf("✖")===0?"#fecaca":"#bfdbfe"),color:offDirMsg.indexOf("✖")===0?"#991b1b":"#1e3a8a",fontSize:11.5,fontWeight:700,lineHeight:1.7}}>{offDirMsg}</div>}
+                        <div style={{marginTop:7,fontSize:11,color:"#64748b",lineHeight:1.8}}>
+                          ・決め方：ボタンを押す → 出てきた窓で「ダウンロード」を開く → <b>「新しいフォルダー」で「Hub控え」を作って選ぶ</b>（「ダウンロード」そのものは選べません）。<br/>
+                          ・ブラウザが「編集を許可しますか」と聞いたら<b>許可</b>。次の日に1回、画面の左下に「許可して保存する」が出たら、押して<b>「毎回 許可」</b>の方を選ぶと、その後は聞かれません。
+                        </div>
+                      </div>)}
+                    <div style={{marginTop:8,fontSize:11,color:"#64748b",lineHeight:1.8}}>
+                      ・この設定は<b>この PC だけ</b>のものです。控えを置いておきたい PC で、1回だけ入れてください。<br/>
+                      ・ブラウザが<b>「複数のファイルのダウンロード」</b>を聞いた時は<b>「許可」</b>を押してください。<br/>
+                      ・その日に Hub を1回も開かなかった PC には、その日の控えはできません。
+                    </div>
+                  </div>);
+              })()}
               <div style={{marginTop:13,fontSize:11.5,color:"#64748b",lineHeight:1.9,borderTop:"1px dashed #e2e8f0",paddingTop:11}}>
-                ・保存先は、このパソコンの<b>「ダウンロード」フォルダ</b>です（ファイル名に日付が入ります）。<br/>
+                ・保存先は、このパソコンの<b>「ダウンロード」フォルダ</b>です（ファイル名に日付が入ります。上で控え用のフォルダを決めた PC では、そのフォルダ）。<br/>
                 ・中身は<b>全部の日付</b>。開いてから見たい日を選び、<b>その日だけ印刷</b>できます。<br/>
                 ・<b>お客様の検索</b>と<b>受付メモ用紙</b>も入っています。エクセルは要りません。<br/>
                 ・古い控えは週に1回まとめて消してください（電話番号が入っています）。
